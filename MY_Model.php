@@ -1,622 +1,405 @@
 <?php
+
 /**
  * MY_Model
  *
- * A datamapper like model for CodeIgniter
+ * A class to wrap database functions
  *
  * @author Yvo van Dillen
- * @version 1.0.2
+ * @version 1.0.0
  * @access public
  */
-
-class MY_Model extends CI_Model
+class MY_Model
 {
-    // contains all information about the tables
-    static $table_data = null;
+	// core variables
+	public $table;
+	public $primary_key;
 
-    // when does the table cache needs to be renewed? time to live in seconds (3600=1 hour)
-    static $table_data_cache_ttl = 3600;
+	// row variables
+	public $row;
 
-    // table name for this model
-    public $table = null;
+	// for compatibility with php 8.x+
+	public $var;
 
-    // primary key for the current model
-    public $primary_key = null;
+	// all rows as objects
+	public $all;
 
-    // last query
-    public $last_query = "";
+	// store queries
+	public $queries;
 
-    // the data stored for this specific model
-    public $stored = [];
+	// database metadata
+	static $_table_data = [];
+	static $_table_data_cache_path = null;
+	static $_table_data_cache_ttl = 900;
 
-    // variables set if they do not exist (php 8.3)
-    public $variables = [];
+	/**
+	 *  @brief Construct the object and set it up
+	 *
+	 *  @return void
+	 *
+	 */
+	public function __construct($id = null)
+	{
+		// setup cache
+		self::$_table_data_cache_path =
+			APPPATH . "cache" . DIRECTORY_SEPARATOR . "_table_data_cache.php";
+		// get table data
+		$this->table_data();
+		// get table name of this object
+		if (empty($this->table)) {
+			// try to get the classname if the tableis empty
+			$this->table = get_class($this);
+			// remove _model
+			$this->table = str_replace("_model", "", $object_name);
+			// transform to lowercase
+			$this->table = strtolower($object_name);
+			// add an 's'
+			$this->table .= "s";
+		}
+		// fetch primary key
+		$this->primary_key = $this->primary_key();
+		// reset object
+		$this->reset();
+		// if given an $id
+		if (!empty($id)) {
+			$this->get($id);
+		}
+	}
 
-    // array of columns to be protected
-    public $protected = [];
+	/**
+	 *  @brief Reset variables in this object
+	 *
+	 *  @return $this
+	 *
+	 */
+	public function reset()
+	{
+		// reset the var/row/queries and reset the all variable
+		$this->var = $this->row = $this->queries = [];
+		$this->all = [&$this];
+		return $this;
+	}
 
-    // the field containing the slug (optional)
-    public $slug_key = "slug";
+	/**
+	 *  @brief Get object(s) from database
+	 *
+	 *  @return $this
+	 *
+	 *  @details Accepts one parameter (assuming primary_key)
+	 *
+	 */
+	public function get()
+	{
+		// empty variables
+		$this->reset();
+		// do we have an argument? assume it's the primary key
+		if (func_num_args() > 0) {
+			$id = func_get_arg(0);
+			$this->db->where($this->primary_key, $id);
+		}
+		// execute and store the query result
+		$this->query_result = $this->db->get($this->table);
+		$result = $this->query_result->result_array();
+		// log query
+		$this->queries[] = $this->db->last_query();
 
-    // more results stored in here (where the first is always this)
-    public $all = [];
+		// fill the all table with the first as a reference to self
+		$count = 0;
+		$model = &$this;
+		$this->all = [&$this];
 
-    /**
-     * MY_Model::__construct()
-     *
-     * @param integer $id
-     * @return void
-     */
-    function __construct($id = null)
-    {
-        $this->_get_table();
-        $this->_get_table_data();
-        if (!empty($id)) {
-            if ($this->_database_connected()) {
-                $this->where($this->primary_key, $id);
-                $this->get();
-                if (!$this->exists()) {
-                    if ($this->has_field($this->slug_key)) {
-                        $this->where($this->slug_key, $id);
-                        $this->get();
-                    }
-                }
-            }
-        }
-    }
+		// loop over the result array
+		foreach ($result as $row) {
+			// if the loop count > 0
+			if ($count > 0) {
+				// create a new model to add
+				$class = get_class($this);
+				$model = new $class();
+			}
+			// loop over the row variables (in case of joins)
+			foreach ($row as $name => $value) {
+				$model->$name = $value;
+			}
+			// if the loop count > 0 add it to the all
+			if ($count > 0) {
+				$this->all[] = $model;
+			}
+			$count++;
+		}
+		return $this;
+	}
 
-    /**
-     * MY_Model::id()
-     *
-     * Returns the primary key or the slug depending if it exists
-     *
-     * @return primary_key or slug field
-     */
-    function id()
-    {
-        if (!empty($this->stored[$this->slug_key])) {
-            return $this->stored[$this->slug_key];
-        }
-        if (!empty($this->stored[$this->primary_key])) {
-            return $this->stored[$this->primary_key];
-        }
-        return null;
-    }
+	/**
+	 *  @brief Save object to database
+	 *
+	 *  @return boolean
+	 *
+	 */
+	public function save()
+	{
+		// get row data
+		$data = $this->row;
+		// empty primary key? insert. else update.
+		if (empty($this->primary_key) ||
+			empty($this->row[$this->primary_key])) {
+			// execute
+			if ($this->db->insert($this->table, $data)) {
+				// log query
+				$this->queries[] = $this->db->last_query();
+				// set primary key with last insert id
+				$this->row[$this->primary_key] = $this->db->insert_id();
+				// success
+				return true;
+			}
+		} else {
+			// unset the primary key
+			unset($data[$this->primary_key]);
+			// setup the query
+			$this->db->where(
+				$this->primary_key,
+				$this->row[$this->primary_key],
+			);
+			$this->db->set($data);
+			// execute
+			if ($this->db->update($this->table)) {
+				// log query
+				$this->queries[] = $this->db->last_query();
+				// success
+				return true;
+			}
+		}
+		// error
+		return false;
+	}
 
-    /**
-     * MY_Model::exists()
-     *
-     * Checks if the object is correctly loaded
-     *
-     * @return bool
-     */
-    function exists()
-    {
-        return !empty($this->stored[$this->primary_key]);
-    }
+	// Magic functions ---------------------------------------------------
 
-    /**
-     * MY_Model::get()
-     *
-     * Same like get in the database class except
-     * fills the stored and variable all variable
-     *
-     * @return
-     */
-    function get()
-    {
-        if ($this->_database_connected()) {
-            $result = $this->db->get($this->table)->result();
-            $this->last_query = $this->db->last_query();
-            if (empty($result)) {
-                $this->reset();
-            } else {
-                $this->all = [];
-                foreach ($result as $index => $row) {
-                    if ($index == 0) {
-                        $object = &$this;
-                    } else {
-                        $class = $this->_get_called_class();
-                        $object = new $class();
-                    }
-                    foreach ($row as $name => $value) {
-                        if (isset($object->stored[$name])) {
-                            $object->stored[$name] = $value;
-                        } else {
-                            $object->$name = $value;
-                        }
-                    }
-                    $this->all[] = $object;
-                }
-            }
-        }
-        return $this;
-    }
+	/**
+	 *  @brief Check if property exists
+	 *
+	 *  @param string $key Name of the property
+	 *  @return mixed if found
+	 *
+	 *  @details Searches in order: $this->row, $this->$key, $this->var, codeigniter->$key
+	 *
+	 */
+	public function __isset($key)
+	{
+		// search row data
+		if (is_array($this->row) && array_key_exists($key, $this->row)) {
+			return true;
+		}
+		// search properties of this class
+		if (property_exists($this, $key)) {
+			return true;
+		}
+		// search dynamic data
+		if (is_array($this->var) && array_key_exists($key, $this->var)) {
+			return true;
+		}
+		// search properties of ci instance
+		$ci = &get_instance();
+		if (property_exists($ci, $key)) {
+			return true;
+		}
+		// search magic method
+		$method = '__get_' . $key;
+		if (method_exists($this, $method)) {
+			return true;
+		}
+		return false;
+	}
 
-    /**
-     * MY_Model::save()
-     *
-     * Saves the current model to the database
-     * It updates or inserts the data depending
-     * on whether the data exists
-     *
-     * @return bool
-     */
-    public function save()
-    {
-        $result = false;
+	/**
+	 *  @brief Get property of the object
+	 *
+	 *  @param string $key Name of the property
+	 *  @return mixed if found
+	 *
+	 *  @details Searches in order: $this->row, $this->$key, $this->var, codeigniter->$key
+	 *
+	 */
+	public function __get($key)
+	{
+		// search row data
+		if (is_array($this->row) && array_key_exists($key, $this->row)) {
+			return $this->row[$key];
+		}
+		// search properties of this class
+		if (property_exists($this, $key)) {
+			return $this->$key;
+		}
+		// search dynamic data
+		if (is_array($this->var) && array_key_exists($key, $this->var)) {
+			return $this->var[$key];
+		}
+		// search properties of ci instance
+		$ci = &get_instance();
+		if (property_exists($ci, $key)) {
+			return $ci->$key;
+		}
+		// search magic method
+		$method = '__get_' . $key;
+		if (method_exists($this, $method)) {
+			return call_user_func([$this, $method]);
+		}
+		return null;
+	}
 
-        if ($this->_database_connected()) {
-            $data = $this->stored;
+	/**
+	 *  @brief Set property of the object
+	 *
+	 *  @param string $key Name of the property
+	 *  @param mixed $value Value of the property
+	 *  @return $this
+	 *
+	 *  @details Sets in order: $this->row, $this->$key, codeigniter->$key, $this->var
+	 *
+	 */
+	public function __set($key, $value)
+	{
+		// set row data
+		if (!empty(self::$_table_data[$this->table][$key])) {
+			$this->row[$key] = $value;
+			return;
+		}
+		// set properties of this class
+		if (property_exists($this, $key)) {
+			$this->$key = $value;
+			return;
+		}
+		// set properties of ci instance
+		$ci = &get_instance();
+		if (property_exists($ci, $key)) {
+			$ci->$key = $value;
+			return;
+		}
+		// set dynamic data
+		$this->var[$key] = $value;
+		return $this;
+	}
 
-            if (!in_array($this->primary_key, $this->protected)) {
-                $this->protected[] = $this->primary_key;
-            }
+	/**
+	 *  @brief Calls a method on this object
+	 *
+	 *  @param string $method Method to call
+	 *  @param array $args Array of arguments
+	 *  @return $this->$method($args)
+	 *
+	 *  @details Calls in order: $this->$method, $this->db->$method, codeigniter->$method
+	 *
+	 */
+	public function __call($method, $args)
+	{
+		// this object
+		if (method_exists($this, $method)) {
+			return call_user_func_array([$this, $method], $args);
+		}
+		// database object
+		if (method_exists($this->db, $method)) {
+			return call_user_func_array([$this->db, $method], $args);
+		}
+		// instance
+		$ci = &get_instance();
+		if (method_exists($ci, $method)) {
+			return call_user_func_array([$ci, $method], $args);
+		}
+		return null;
+	}
 
-            foreach ($data as $index => $value) {
-                if (in_array($index, $this->protected)) {
-                    unset($data[$index]);
-                }
-            }
+	// Table information ---------------------------------------------------
 
-            if (!empty($this->slug_key) && $this->has_field($this->slug_key)) {
-                if (empty($data[$this->slug_key])) {
-                    $this->stored[$this->slug_key] = $data[
-                        $this->slug_key
-                    ] = $this->_slugify();
-                } else {
-                    unset($data[$this->slug_key]);
-                }
-            }
+	/**
+	 *  @brief Retieve table data of the database
+	 *
+	 *  @param [in] $force_reload Boolean whether to force reload the info
+	 *  @return array The table data
+	 *
+	 *  @details
+	 */
+	static function table_data($force_reload = false)
+	{
+		// reload the table data?
+		if ($force_reload) {
+			self::$_table_data = [];
+		} else {
+			// already loaded?
+			if (!empty(self::$_table_data)) {
+				return self::$_table_data;
+			}
+		}
 
-            if ($this->exists()) {
-                if (array_key_exists("updated", $data)) {
-                    $this->stored["updated"] = $data["updated"] = date(
-                        "Y-m-d H:i:s"
-                    );
-                }
-                $this->where(
-                    $this->primary_key,
-                    $this->stored[$this->primary_key]
-                );
-                $result = $this->db->update($this->table, $data);
-            } else {
-                if (array_key_exists("created", $data)) {
-                    $this->stored["created"] = $data["created"] = date(
-                        "Y-m-d H:i:s"
-                    );
-                }
-                if (array_key_exists("updated", $data)) {
-                    $this->stored["updated"] = $data["updated"] = date(
-                        "Y-m-d H:i:s"
-                    );
-                }
-                $result = $this->db->insert($this->table, $data);
-                if ($result) {
-                    $this->stored[$this->primary_key] = $this->db->insert_id();
-                }
-            }
-            $this->last_query = $this->db->last_query();
-        }
-        return $result;
-    }
+		// is the cache ttl set and does the cache file exists?
+		if (!$force_reload &&
+			(int) self::$_table_data_cache_ttl > 0 &&
+			file_exists(self::$_table_data_cache_path)) {
+			// calculate the expiry based on modified date
+			$expires =
+				filemtime(self::$_table_data_cache_path) +
+				(int) self::$_table_data_cache_ttl;
+			// is the cache not expired?
+			if (time() < $expires) {
+				// load the cache file
+				include self::$_table_data_cache_path;
+				// is the cache data set?
+				if (!empty($_table_data_cache)) {
+					// set the cache data
+					self::$_table_data = $_table_data_cache;
+					// free up memory
+					$_table_data_cache = null;
+					// return the cache data
+					return self::$_table_data;
+				}
+			}
+		}
 
-    /**
-     * MY_Model::delete()
-     *
-     * deletes the current data from the database
-     *
-     * @return
-     */
-    public function delete()
-    {
-        $result = false;
+		// contruct table data
+		$ci = &get_instance();
+		foreach ($ci->db->list_tables() as $table) {
+			self::$_table_data[$table] = [];
+			foreach ($ci->db->field_data($table) as $field) {
+				$name = $field->name;
+				self::$_table_data[$table][$name] = (array) $field;
+			}
+		}
 
-        if ($this->_database_connected()) {
-            if ($this->exists()) {
-                // delete self
-                $this->where(
-                    $this->primary_key,
-                    $this->stored[$this->primary_key]
-                );
-                $result = $this->db->delete($this->table);
-                $this->last_query = $this->db->last_query();
-            }
-        }
-        $this->reset();
-        return $result;
-    }
+		// is the cache ttl set
+		if ((int) self::$_table_data_cache_ttl > 0) {
+			// construct the cache content
+			$php = sprintf("<?php\n\n// Created: %s\n// Expires: %s\n\$_table_data_cache = %s;",
+				date("Y-m-d H:i:s"),
+				date("Y-m-d H:i:s", time() + self::$_table_data_cache_ttl),
+				var_export(self::$_table_data, true),
+			);
+			// try to write the cache data
+			@file_put_contents(self::$_table_data_cache_path, $php);
+		}
+		return self::$_table_data;
+	}
 
-    /**
-     * MY_Model::fill()
-     *
-     * @param object|array $data
-     * @param boolean $only_fill_stored if true it will only fill the stored variable
-     * @return self
-     */
-    public function fill($data, $only_fill_stored = true)
-    {
-        if (is_array($data) || is_object($data)) {
-            foreach ($data as $name => $value) {
-                if ($only_fill_stored) {
-                    if (array_key_exists($name, $this->stored)) {
-                        $this->$name = $value;
-                    }
-                } else {
-                    $this->$name = $value;
-                }
-            }
-        }
-        return $this;
-    }
-
-    /**
-     * MY_Model::reset()
-     *
-     * Empties the current model and fills the data for the model
-     *
-     * @return self
-     */
-    public function reset()
-    {
-        $this->all = [];
-        if (isset(MY_Model::$table_data[$this->table])) {
-            foreach (MY_Model::$table_data[$this->table] as $field) {
-                if (empty($this->primary_key) && $field["primary_key"] == 1) {
-                    $this->primary_key = $field["name"];
-                }
-                $this->stored[$field["name"]] = $field["default"];
-            }
-        }
-        return $this;
-    }
-
-    /**
-     * MY_Model::count_all()
-     *
-     * Counts all records with the current parameters and options
-     * It will clone the codeigniter database and query on the clone
-     *
-     * @return int
-     */
-    public function count_all()
-    {
-        if ($this->_database_connected()) {
-            $db = clone $this->db;
-            $row = $db
-                ->select("COUNT(*) as count_all")
-                ->get($this->table)
-                ->row();
-            if (!empty($row->count_all)) {
-                return $row->count_all;
-            }
-        }
-        return 0;
-    }
-
-    /**
-     * MY_Model::as_options()
-     *
-     * Creates an associative array for the use of dropdowns
-     *
-     * @param string $key The key (column) to use as the key
-     * @param string $value The value (column) to use as the label
-     * @param bool $get_if_empty Retrieve the dataset if it is empty
-     * @return array
-     */
-    public function as_options(
-        $key = "id",
-        $value = "title",
-        $get_if_empty = true
-    ) {
-        $options = [];
-        if (!$this->exists() && $get_if_empty) {
-            $this->get();
-        }
-        foreach ($this->all as $model) {
-            $options[$model->$key] = $model->$value;
-        }
-        return $options;
-    }
-
-    /**
-     * MY_Model::has_field()
-     *
-     * @param string $field The fieldname to check
-     * @param string $table Optional table to check on
-     * @return boolean
-     */
-    public function has_field($field, $table = null)
-    {
-        $table = empty($table) ? $this->table : $table;
-        if (!empty(MY_Model::$table_data[$table])) {
-            foreach (MY_Model::$table_data[$table] as $data) {
-                if ($data["name"] == $field) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    /**
-     * MY_Model::delete_cache()
-     *
-     * Removes the table_data cache file
-     * @return boolean
-     */
-    static function delete_cache()
-    {
-        $cache_file = APPPATH . "cache/table_data.php";
-        if (is_file($cache_file)) {
-            return @unlink($cache_file);
-        }
-        return true;
-    }
-
-    /********************************
-     * Magic functions
-     *******************************/
-    /**
-     * MY_Model::__get()
-     *
-     * First checks if $name exists in the $stored variable
-     * Second checks for the function __get_$name()
-     * Third checks to see if it exists in the model
-     * Fourth checks if the codeigniter has it
-     *
-     * @param mixed $name Name of the property or value to get
-     * @return mixed
-     */
-    public function __get($name)
-    {
-        if (array_key_exists($name, $this->stored)) {
-            return $this->stored[$name];
-        } elseif (method_exists($this, "__get_" . $name)) {
-            return call_user_func([$this, "__get_" . $name]);
-        } elseif (isset($this->$name)) {
-            return $this->$name;
-        } elseif (isset($this->variables[$name])) {
-            return $this->variables[$name];
-        } elseif (isset(get_instance()->$name)) {
-            return get_instance()->$name;
-        }
-        return null;
-    }
-
-    /**
-     * MY_Model::__set()
-     *
-     * @param string $name Name of the property to set
-     * @param mixed $value The value of the property
-     * @return void
-     */
-    public function __set($name, $value)
-    {
-        if (array_key_exists($name, $this->stored)) {
-            $this->stored[$name] = $value;
-        } elseif (isset($this->$name)) {
-            $this->$name = $value;
-        } else {
-            $this->variables[$name] = $value;
-        }
-    }
-
-    /**
-     * MY_Model::__isset()
-     *
-     * @param string $name Name of the property to test
-     * @return bool
-     */
-    public function __isset($name)
-    {
-        if (array_key_exists($name, $this->stored)) {
-            return true;
-        } else {
-            return isset($this->$name);
-        }
-    }
-
-    /**
-     * MY_Model::__call()
-     *
-     * First checks if this model has a function by the name
-     * Seconds tries the database if that function exists
-     *
-     * @param string $name name of the function to call
-     * @param mixed $arguments Array of arguments
-     * @return
-     */
-    public function __call($name, $arguments)
-    {
-        if (method_exists($this, $name)) {
-            return call_user_func_array([$this, $name], $arguments);
-        } elseif (
-            $this->_database_connected() &&
-            method_exists($this->db, $name)
-        ) {
-            call_user_func_array([$this->db, $name], $arguments);
-            return $this;
-        } else {
-            return null;
-        }
-    }
-
-    /***********************************
-     * Private and protected functions
-     **********************************/
-
-    /**
-     * MY_Model::_get_table_data()
-     *
-     * Lists all tables and gets the definition of all tables
-     * If caching is enabled (MY_Model::$table_data_cache_ttl > 0) it will cache the
-     * table data for that amount of time
-     *
-     * @return void
-     */
-    private function _get_table_data()
-    {
-        if (!is_array(MY_Model::$table_data)) {
-            $cache_file = APPPATH . "cache/table_data.php";
-            if (
-                MY_Model::$table_data_cache_ttl > 0 &&
-                file_exists($cache_file)
-            ) {
-                if (
-                    time() - filemtime($cache_file) <
-                    MY_Model::$table_data_cache_ttl
-                ) {
-                    include $cache_file;
-                    if (!empty($table_data)) {
-                        MY_Model::$table_data = $table_data;
-                        $this->reset();
-                        return;
-                    }
-                }
-            }
-
-            MY_Model::$table_data = [];
-            if (isset(get_instance()->db)) {
-                $tables = $this->db->list_tables();
-                foreach ($tables as $table) {
-                    MY_Model::$table_data[$table] = $this->db->field_data(
-                        $table
-                    );
-                    foreach (MY_Model::$table_data[$table] as &$field) {
-                        $field = (array) $field;
-                    }
-                }
-            }
-            if (MY_Model::$table_data_cache_ttl > 0) {
-                $data =
-                    "<?php" .
-                    PHP_EOL .
-                    '$table_data = ' .
-                    var_export(MY_Model::$table_data, true) .
-                    ";";
-                file_put_contents($cache_file, $data);
-            }
-        }
-        $this->reset();
-    }
-
-    /**
-     * MY_Model::_get_table()
-     *
-     * If $table is not set, this function tries to guess the
-     * pluralized table name based on the model name
-     * e.g. User_model = users
-     *
-     * @return
-     */
-    private function _get_table()
-    {
-        if (!is_string($this->table)) {
-            $this->load->helper("inflector");
-            $class = preg_replace(
-                '#((_m|_model)$|$(m_))?#',
-                "",
-                strtolower($this->_get_called_class())
-            );
-            $this->table = plural(strtolower($class));
-        }
-    }
-
-    /**
-     * MY_Model::_slugify()
-     *
-     * Generate a unique slug for the current row based on the table and a UUID
-     *
-     * @return string
-     */
-
-    protected function _slugify($str = "")
-    {
-        $this->load->helper("url");
-        $this->load->helper("inflector");
-        while (1) {
-            $str = empty($str) ? singular($this->table) : "";
-            $slug = empty($str) ? "" : $str . "-";
-            $uuid = sprintf(
-                "%04x%04x-%04x-%04x-%04x-%04x%04x%04x",
-                // 32 bits for "time_low"
-                mt_rand(0, 0xffff),
-                mt_rand(0, 0xffff),
-                // 16 bits for "time_mid"
-                mt_rand(0, 0xffff),
-                // 16 bits for "time_hi_and_version",
-
-                // four most significant bits holds version number 4
-                mt_rand(0, 0x0fff) | 0x4000,
-                // 16 bits, 8 bits for "clk_seq_hi_res",
-
-                // 8 bits for "clk_seq_low",
-
-                // two most significant bits holds zero and one for variant DCE1.1
-                mt_rand(0, 0x3fff) | 0x8000,
-                // 48 bits for "node"
-                mt_rand(0, 0xffff),
-                mt_rand(0, 0xffff),
-                mt_rand(0, 0xffff)
-            );
-            $slug = url_title("{$slug}{$uuid}", "-", true);
-            if ($this->_database_connected()) {
-                $result = $this->db
-                    ->where($this->slug_key, $slug)
-                    ->limit(1)
-                    ->get($this->table)
-                    ->result();
-                if (empty($result)) {
-                    break;
-                }
-            } else {
-                return $slug;
-            }
-        }
-        return $slug;
-    }
-
-    /**
-     * MY_Model::_database_connected()
-     *
-     * Checks whether we have a database connection
-     *
-     * @return boolean
-     */
-    protected function _database_connected()
-    {
-        return !empty(get_instance()->db);
-    }
-
-    /********************************
-     * Compatibility functions
-     *******************************/
-
-    /**
-     * MY_Model::_get_called_class()
-     *
-     * Get the name of the calling model class
-     *
-     * @return string
-     */
-    private function _get_called_class()
-    {
-        if (function_exists("get_called_class")) {
-            return get_called_class();
-        } else {
-            $objects = [];
-            $traces = debug_backtrace();
-            foreach ($traces as $trace) {
-                if (isset($trace["object"])) {
-                    if (is_object($trace["object"])) {
-                        $objects[] = $trace["object"];
-                    }
-                }
-            }
-            if (count($objects)) {
-                return get_class($objects[0]);
-            }
-        }
-    }
+	/**
+	 *  @brief Get the primary key of this object
+	 *
+	 *  @return mixed The primary key if found
+	 *
+	 */
+	public function primary_key()
+	{
+		if (empty($this->primary_key)) {
+			if (!empty(self::$_table_data[$this->table]) &&
+				is_array(self::$_table_data[$this->table])) {
+				// find the primary key
+				foreach (self::$_table_data[$this->table] as $field) {
+					if (!empty($field["name"]) &&
+						!empty($field["primary_key"])) {
+						if ($field["primary_key"]) {
+							$this->primary_key = $field["name"];
+							break;
+						}
+					}
+				}
+			}
+		}
+		return $this->primary_key;
+	}
 }
